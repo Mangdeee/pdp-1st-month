@@ -1,0 +1,316 @@
+name: Deploy to Production
+
+on:
+    push:
+        branches: [main]
+        tags: ["v*"]
+    workflow_dispatch:
+        inputs:
+            environment:
+                description: "Environment to deploy to"
+                required: true
+                default: "staging"
+                type: choice
+                options:
+                    - staging
+                    - production
+
+env:
+    REGISTRY: ghcr.io
+    IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+    # Build and push Docker image
+    build-and-push:
+        name: Build and Push Docker Image
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            packages: write
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v3
+
+            - name: Log in to Container Registry
+              uses: docker/login-action@v3
+              with:
+                  registry: ${{ env.REGISTRY }}
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Extract metadata
+              id: meta
+              uses: docker/metadata-action@v5
+              with:
+                  images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+                  tags: |
+                      type=ref,event=branch
+                      type=ref,event=pr
+                      type=semver,pattern={{version}}
+                      type=semver,pattern={{major}}.{{minor}}
+                      type=raw,value=latest,enable={{is_default_branch}}
+
+            - name: Build and push Docker image
+              uses: docker/build-push-action@v5
+              with:
+                  context: .
+                  platforms: linux/amd64,linux/arm64
+                  push: true
+                  tags: ${{ steps.meta.outputs.tags }}
+                  labels: ${{ steps.meta.outputs.labels }}
+                  cache-from: type=gha
+                  cache-to: type=gha,mode=max
+
+    # Deploy to Staging
+    deploy-staging:
+        name: Deploy to Staging
+        runs-on: ubuntu-latest
+        needs: build-and-push
+        if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+        environment: staging
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+                  aws-region: ${{ secrets.AWS_REGION }}
+
+            - name: Deploy to ECS (Staging)
+              run: |
+                  # Update ECS service with new image
+                  aws ecs update-service \
+                    --cluster task-manager-staging \
+                    --service task-manager-staging-service \
+                    --force-new-deployment
+
+            - name: Wait for deployment
+              run: |
+                  aws ecs wait services-stable \
+                    --cluster task-manager-staging \
+                    --services task-manager-staging-service
+
+            - name: Run Newman tests against staging
+              run: |
+                  npm install -g newman
+
+                  # Wait for staging to be ready
+                  sleep 30
+
+                  # Create staging environment
+                  cat > postman/staging-environment.json << EOF
+                  {
+                    "id": "staging-env",
+                    "name": "Staging Environment",
+                    "values": [
+                      {
+                        "key": "base_url",
+                        "value": "${{ secrets.STAGING_URL }}",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "api_version",
+                        "value": "v1",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "environment",
+                        "value": "staging",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "task_id",
+                        "value": "",
+                        "type": "any",
+                        "enabled": true
+                      }
+                    ],
+                    "_postman_variable_scope": "environment"
+                  }
+                  EOF
+
+                  # Run Newman tests
+                  newman run postman/Task_Manager_API.postman_collection.json \
+                    -e postman/staging-environment.json \
+                    --reporters cli,json \
+                    --reporter-json-export staging-newman-report.json \
+                    --suppress-exit-code
+
+            - name: Upload staging test results
+              uses: actions/upload-artifact@v3
+              with:
+                  name: staging-newman-report
+                  path: staging-newman-report.json
+
+    # Deploy to Production
+    deploy-production:
+        name: Deploy to Production
+        runs-on: ubuntu-latest
+        needs: [build-and-push, deploy-staging]
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'production')
+        environment: production
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+                  aws-region: ${{ secrets.AWS_REGION }}
+
+            - name: Deploy to ECS (Production)
+              run: |
+                  # Update ECS service with new image
+                  aws ecs update-service \
+                    --cluster task-manager-production \
+                    --service task-manager-production-service \
+                    --force-new-deployment
+
+            - name: Wait for deployment
+              run: |
+                  aws ecs wait services-stable \
+                    --cluster task-manager-production \
+                    --services task-manager-production-service
+
+            - name: Run Newman smoke tests against production
+              run: |
+                  npm install -g newman
+
+                  # Wait for production to be ready
+                  sleep 30
+
+                  # Create production environment
+                  cat > postman/production-environment.json << EOF
+                  {
+                    "id": "production-env",
+                    "name": "Production Environment",
+                    "values": [
+                      {
+                        "key": "base_url",
+                        "value": "${{ secrets.PRODUCTION_URL }}",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "api_version",
+                        "value": "v1",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "environment",
+                        "value": "production",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "task_id",
+                        "value": "",
+                        "type": "any",
+                        "enabled": true
+                      },
+                      {
+                        "key": "api_key",
+                        "value": "${{ secrets.PRODUCTION_API_KEY }}",
+                        "type": "secret",
+                        "enabled": true
+                      }
+                    ],
+                    "_postman_variable_scope": "environment"
+                  }
+                  EOF
+
+                  # Run Newman smoke tests (health check and basic functionality)
+                  newman run postman/Task_Manager_API.postman_collection.json \
+                    -e postman/production-environment.json \
+                    --folder "Health & Status" \
+                    --reporters cli,json \
+                    --reporter-json-export production-newman-report.json \
+                    --suppress-exit-code
+
+            - name: Upload production test results
+              uses: actions/upload-artifact@v3
+              with:
+                  name: production-newman-report
+                  path: production-newman-report.json
+
+            - name: Create GitHub Release
+              if: startsWith(github.ref, 'refs/tags/v')
+              uses: actions/create-release@v1
+              env:
+                  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              with:
+                  tag_name: ${{ github.ref_name }}
+                  release_name: Release ${{ github.ref_name }}
+                  draft: false
+                  prerelease: false
+
+    # Rollback job (manual trigger)
+    rollback:
+        name: Rollback Deployment
+        runs-on: ubuntu-latest
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'rollback'
+        environment: production
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+                  aws-region: ${{ secrets.AWS_REGION }}
+
+            - name: Rollback ECS service
+              run: |
+                  # Get the previous task definition
+                  PREVIOUS_TASK_DEF=$(aws ecs describe-services \
+                    --cluster task-manager-production \
+                    --services task-manager-production-service \
+                    --query 'services[0].deployments[1].taskDefinition' \
+                    --output text)
+
+                  # Rollback to previous task definition
+                  aws ecs update-service \
+                    --cluster task-manager-production \
+                    --service task-manager-production-service \
+                    --task-definition $PREVIOUS_TASK_DEF
+
+            - name: Wait for rollback
+              run: |
+                  aws ecs wait services-stable \
+                    --cluster task-manager-production \
+                    --services task-manager-production-service
+
+    # Deployment Summary
+    deployment-summary:
+        name: Deployment Summary
+        runs-on: ubuntu-latest
+        needs: [deploy-staging, deploy-production, rollback]
+        if: always()
+
+        steps:
+            - name: Deployment Summary
+              run: |
+                  echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+                  echo "| Environment | Status |" >> $GITHUB_STEP_SUMMARY
+                  echo "|-------------|--------|" >> $GITHUB_STEP_SUMMARY
+                  echo "| Staging | ${{ needs.deploy-staging.result }} |" >> $GITHUB_STEP_SUMMARY
+                  echo "| Production | ${{ needs.deploy-production.result }} |" >> $GITHUB_STEP_SUMMARY
+                  echo "| Rollback | ${{ needs.rollback.result }} |" >> $GITHUB_STEP_SUMMARY

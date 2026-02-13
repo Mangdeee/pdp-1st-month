@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  test:
+    name: Test and Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Run tests
+        run: make test
+
+      - name: Run linter
+        run: make lint
+        continue-on-error: true
+
+      - name: Run go vet
+        run: make vet
+
+      - name: Install gosec
+        run: |
+          export GOTOOLCHAIN=auto
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+
+      - name: Run gosec security scanner
+        run: |
+          export PATH=$PATH:$(go env GOPATH)/bin
+          gosec ./...
+        continue-on-error: true
+
+      - name: Generate gosec JSON report
+        run: |
+          export PATH=$PATH:$(go env GOPATH)/bin
+          gosec -no-fail -fmt json -out gosec-report.json ./...
+
+      - name: Upload gosec report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gosec-security-report
+          path: gosec-report.json
+          retention-days: 30
+
+      - name: Comment PR with security issues
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = JSON.parse(fs.readFileSync('gosec-report.json', 'utf8'));
+
+            if (report.Issues && report.Issues.length > 0) {
+              let comment = '## 🔒 Gosec Security Scan Results\n\n';
+              comment += `Found **${report.Issues.length}** security issue(s):\n\n`;
+              
+              report.Issues.forEach((issue, index) => {
+                comment += `### ${index + 1}. ${issue.rule_id} (${issue.severity})\n`;
+                comment += `- **File**: \`${issue.file}\`\n`;
+                comment += `- **Line**: ${issue.line}\n`;
+                comment += `- **Confidence**: ${issue.confidence}\n`;
+                comment += `- **CWE**: ${issue.cwe ? issue.cwe.id : 'N/A'}\n`;
+                comment += `\n\`\`\`\n${issue.code}\n\`\`\`\n\n`;
+              });
+              
+              comment += `\n**Summary**: ${report.Stats.files} files scanned, ${report.Stats.lines} lines analyzed\n`;
+              
+              github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: comment
+              });
+            } else {
+              github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: '## ✅ Gosec Security Scan\n\nNo security issues found! 🎉'
+              });
+            }
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: go.sum
+
+      - name: Build
+        run: make build
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: task-manager-binary
+          path: bin/task-manager

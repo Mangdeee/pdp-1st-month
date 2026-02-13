@@ -1,0 +1,348 @@
+name: Security Scan
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    # Run security scan daily at 2 AM UTC
+    - cron: "0 2 * * *"
+
+jobs:
+  # SAST - Static Application Security Testing
+  gosec:
+    name: Gosec SAST Scanner
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: go.sum
+
+      - name: Install dependencies
+        run: go mod download
+
+      - name: Install gosec
+        run: |
+          export GOTOOLCHAIN=auto
+          go install github.com/securego/gosec/v2/cmd/gosec@latest
+
+      - name: Run gosec security scanner
+        id: gosec
+        run: |
+          export PATH=$PATH:$(go env GOPATH)/bin
+          gosec ./... || echo "issues_found=true" >> $GITHUB_OUTPUT
+
+      - name: Generate gosec JSON report
+        if: always()
+        run: |
+          export PATH=$PATH:$(go env GOPATH)/bin
+          gosec -no-fail -fmt json -out gosec-report.json ./...
+
+      - name: Check for critical/high severity issues
+        id: check_severity
+        if: always()
+        run: |
+          export PATH=$PATH:$(go env GOPATH)/bin
+          CRITICAL_COUNT=$(jq '[.Issues[] | select(.severity == "HIGH" or .severity == "CRITICAL")] | length' gosec-report.json)
+          echo "critical_count=$CRITICAL_COUNT" >> $GITHUB_OUTPUT
+
+          if [ "$CRITICAL_COUNT" -gt 0 ]; then
+            echo "❌ Found $CRITICAL_COUNT critical/high severity issues"
+            echo "has_critical=true" >> $GITHUB_OUTPUT
+          else
+            echo "✅ No critical/high severity issues found"
+            echo "has_critical=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload gosec report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gosec-security-report
+          path: gosec-report.json
+          retention-days: 30
+
+      - name: Publish gosec results to PR
+        if: github.event_name == 'pull_request' && steps.gosec.outputs.issues_found == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            try {
+              const report = JSON.parse(fs.readFileSync('gosec-report.json', 'utf8'));
+              
+              if (report.Issues && report.Issues.length > 0) {
+                let comment = '## 🔒 Gosec Security Scan Results\n\n';
+                comment += `⚠️ Found **${report.Issues.length}** security issue(s)\n\n`;
+                
+                // Count by severity
+                const bySeverity = {};
+                report.Issues.forEach(issue => {
+                  bySeverity[issue.severity] = (bySeverity[issue.severity] || 0) + 1;
+                });
+                
+                comment += '**Severity Breakdown:**\n';
+                Object.entries(bySeverity).forEach(([severity, count]) => {
+                  const emoji = severity === 'HIGH' || severity === 'CRITICAL' ? '🔴' : 
+                               severity === 'MEDIUM' ? '🟡' : '🟢';
+                  comment += `- ${emoji} ${severity}: ${count}\n`;
+                });
+                comment += '\n';
+                
+                comment += '<details>\n<summary>Click to view details</summary>\n\n';
+                
+                report.Issues.forEach((issue, index) => {
+                  comment += `### ${index + 1}. ${issue.rule_id} - ${issue.severity} severity\n`;
+                  comment += `- **File**: \`${issue.file}:${issue.line}\`\n`;
+                  comment += `- **Confidence**: ${issue.confidence}\n`;
+                  if (issue.cwe) {
+                    comment += `- **CWE**: ${issue.cwe.id} - ${issue.cwe.desc}\n`;
+                  }
+                  comment += `\n\`\`\`go\n${issue.code}\n\`\`\`\n\n`;
+                });
+                
+                comment += '</details>\n\n';
+                comment += `**Summary**: ${report.Stats.files} files scanned, ${report.Stats.lines} lines analyzed\n`;
+                
+                github.rest.issues.createComment({
+                  issue_number: context.issue.number,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  body: comment
+                });
+              }
+            } catch (error) {
+              console.log('Error parsing gosec report:', error);
+            }
+
+      - name: Fail on critical/high severity issues
+        if: steps.check_severity.outputs.has_critical == 'true'
+        run: |
+          echo "❌ Security gate failed: Found ${{ steps.check_severity.outputs.critical_count }} critical/high severity issues"
+          echo "Please fix these issues before merging"
+          exit 1
+
+  # Dependency Vulnerability Scanning
+  trivy:
+    name: Trivy Dependency Scanner
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "sarif"
+          output: "trivy-results.sarif"
+          severity: "CRITICAL,HIGH,MEDIUM"
+
+      - name: Upload Trivy results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-results.sarif"
+
+      - name: Run Trivy vulnerability scanner (JSON output)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "json"
+          output: "trivy-results.json"
+          severity: "CRITICAL,HIGH,MEDIUM"
+
+      - name: Check for critical vulnerabilities
+        id: check_trivy
+        if: always()
+        run: |
+          if [ -f trivy-results.json ]; then
+            CRITICAL_COUNT=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH")] | length' trivy-results.json)
+            echo "critical_count=$CRITICAL_COUNT" >> $GITHUB_OUTPUT
+            
+            if [ "$CRITICAL_COUNT" -gt 0 ]; then
+              echo "❌ Found $CRITICAL_COUNT critical/high vulnerabilities"
+              echo "has_critical=true" >> $GITHUB_OUTPUT
+            else
+              echo "✅ No critical/high vulnerabilities found"
+              echo "has_critical=false" >> $GITHUB_OUTPUT
+            fi
+          fi
+
+      - name: Upload Trivy report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-vulnerability-report
+          path: trivy-results.json
+          retention-days: 30
+
+      - name: Publish Trivy results to PR
+        if: github.event_name == 'pull_request' && steps.check_trivy.outputs.has_critical == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            try {
+              const report = JSON.parse(fs.readFileSync('trivy-results.json', 'utf8'));
+              
+              let vulnerabilities = [];
+              if (report.Results) {
+                report.Results.forEach(result => {
+                  if (result.Vulnerabilities) {
+                    vulnerabilities = vulnerabilities.concat(
+                      result.Vulnerabilities.filter(v => v.Severity === 'CRITICAL' || v.Severity === 'HIGH')
+                    );
+                  }
+                });
+              }
+              
+              if (vulnerabilities.length > 0) {
+                let comment = '## 🛡️ Trivy Vulnerability Scan Results\n\n';
+                comment += `⚠️ Found **${vulnerabilities.length}** critical/high severity vulnerabilities\n\n`;
+                
+                comment += '<details>\n<summary>Click to view details</summary>\n\n';
+                
+                vulnerabilities.slice(0, 10).forEach((vuln, index) => {
+                  comment += `### ${index + 1}. ${vuln.VulnerabilityID} - ${vuln.Severity}\n`;
+                  comment += `- **Package**: ${vuln.PkgName}\n`;
+                  comment += `- **Installed Version**: ${vuln.InstalledVersion}\n`;
+                  if (vuln.FixedVersion) {
+                    comment += `- **Fixed Version**: ${vuln.FixedVersion}\n`;
+                  }
+                  comment += `- **Description**: ${vuln.Title || vuln.Description || 'N/A'}\n\n`;
+                });
+                
+                if (vulnerabilities.length > 10) {
+                  comment += `\n... and ${vulnerabilities.length - 10} more vulnerabilities\n`;
+                }
+                
+                comment += '</details>\n';
+                
+                github.rest.issues.createComment({
+                  issue_number: context.issue.number,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  body: comment
+                });
+              }
+            } catch (error) {
+              console.log('Error parsing Trivy report:', error);
+            }
+
+      - name: Fail on critical vulnerabilities
+        if: steps.check_trivy.outputs.has_critical == 'true'
+        run: |
+          echo "❌ Security gate failed: Found ${{ steps.check_trivy.outputs.critical_count }} critical/high vulnerabilities"
+          echo "Please update dependencies to fix these vulnerabilities"
+          exit 1
+
+  # Secrets Scanning
+  trufflehog:
+    name: TruffleHog Secrets Scanner
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Fetch all history for all branches
+
+      - name: Run TruffleHog secrets scanner
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          extra_args: --json --only-verified
+
+      - name: Scan for secrets with TruffleHog (full scan)
+        id: trufflehog
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/pwd" trufflesecurity/trufflehog:latest \
+            filesystem /pwd \
+            --json \
+            --no-update \
+            > trufflehog-results.json || true
+
+          if [ -s trufflehog-results.json ]; then
+            SECRET_COUNT=$(wc -l < trufflehog-results.json)
+            if [ "$SECRET_COUNT" -gt 0 ]; then
+              echo "secrets_found=true" >> $GITHUB_OUTPUT
+              echo "secret_count=$SECRET_COUNT" >> $GITHUB_OUTPUT
+              echo "❌ Found $SECRET_COUNT potential secrets"
+            fi
+          else
+            echo "secrets_found=false" >> $GITHUB_OUTPUT
+            echo "✅ No secrets found"
+          fi
+
+      - name: Upload TruffleHog report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trufflehog-secrets-report
+          path: trufflehog-results.json
+          retention-days: 30
+
+      - name: Publish TruffleHog results to PR
+        if: github.event_name == 'pull_request' && steps.trufflehog.outputs.secrets_found == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            try {
+              const content = fs.readFileSync('trufflehog-results.json', 'utf8');
+              const lines = content.trim().split('\n').filter(line => line);
+              
+              if (lines.length > 0) {
+                let comment = '## 🔐 TruffleHog Secrets Scan Results\n\n';
+                comment += `⚠️ Found **${lines.length}** potential secret(s)\n\n`;
+                comment += '**Action Required**: Please review and remove any exposed secrets immediately.\n\n';
+                comment += '<details>\n<summary>⚠️ Click to view details (be careful!)</summary>\n\n';
+                
+                lines.slice(0, 5).forEach((line, index) => {
+                  try {
+                    const finding = JSON.parse(line);
+                    comment += `### ${index + 1}. ${finding.DetectorName || 'Unknown'}\n`;
+                    comment += `- **File**: \`${finding.SourceMetadata?.Data?.Filesystem?.file || 'N/A'}\`\n`;
+                    comment += `- **Verified**: ${finding.Verified ? '✅ Yes' : '❌ No'}\n\n`;
+                  } catch (e) {
+                    // Skip malformed lines
+                  }
+                });
+                
+                if (lines.length > 5) {
+                  comment += `\n... and ${lines.length - 5} more potential secrets\n`;
+                }
+                
+                comment += '</details>\n';
+                
+                github.rest.issues.createComment({
+                  issue_number: context.issue.number,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  body: comment
+                });
+              }
+            } catch (error) {
+              console.log('Error parsing TruffleHog report:', error);
+            }
+
+      - name: Fail on secrets found
+        if: steps.trufflehog.outputs.secrets_found == 'true'
+        run: |
+          echo "❌ Security gate failed: Found ${{ steps.trufflehog.outputs.secret_count }} potential secrets"
+          echo "Please remove all secrets from the codebase and use secure credential management"
+          exit 1

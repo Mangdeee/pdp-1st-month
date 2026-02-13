@@ -1,0 +1,18 @@
+{{ define "google.chat.text" }}
+{{ if eq .Status "firing" }}🚨 *Alert Firing*{{ else }}✅ *Alert Resolved*{{ end }}
+
+*{{ .GroupLabels.alertname }}*
+
+{{ range .Alerts }}
+{{ if .Annotations.summary }}{{ .Annotations.summary }}{{ else }}{{ .Labels.alertname }}{{ end }}
+
+{{ if .Annotations.description }}{{ .Annotations.description }}{{ end }}
+
+*Labels:*
+{{ range .Labels.SortedPairs }}• {{ .Name }}: `{{ .Value }}`
+{{ end }}
+
+*Time:* {{ .StartsAt.Format "2006-01-02 15:04:05 UTC" }}
+{{ end }}
+{{ end }}
+

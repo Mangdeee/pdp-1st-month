@@ -1,0 +1,185 @@
+name: PR Validation with Newman
+
+on:
+    pull_request:
+        branches: [main, develop]
+        types: [opened, synchronize, reopened]
+
+jobs:
+    validate-pr:
+        name: Validate Pull Request
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+
+            - name: Set up Go
+              uses: actions/setup-go@v4
+              with:
+                  go-version: "1.21"
+
+            - name: Install dependencies
+              run: go mod download
+
+            - name: Run unit tests
+              run: go test -v ./...
+
+            - name: Build application
+              run: |
+                  CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o server ./cmd/server
+
+            - name: Start application
+              run: |
+                  ./server &
+                  SERVER_PID=$!
+                  echo "SERVER_PID=$SERVER_PID" >> $GITHUB_ENV
+
+                  # Wait for application to start
+                  sleep 10
+
+                  # Health check
+                  for i in {1..30}; do
+                    if curl -f http://localhost:8080/health; then
+                      echo "Application is ready"
+                      break
+                    fi
+                    echo "Waiting for application to start... ($i/30)"
+                    sleep 2
+                  done
+
+            - name: Install Newman
+              run: npm install -g newman
+
+            - name: Create test environment
+              run: |
+                  cat > postman/pr-test-environment.json << EOF
+                  {
+                    "id": "pr-test-env",
+                    "name": "PR Test Environment",
+                    "values": [
+                      {
+                        "key": "base_url",
+                        "value": "http://localhost:8080",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "api_version",
+                        "value": "v1",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "environment",
+                        "value": "pr-test",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "task_id",
+                        "value": "",
+                        "type": "any",
+                        "enabled": true
+                      }
+                    ],
+                    "_postman_variable_scope": "environment"
+                  }
+                  EOF
+
+            - name: Run Newman tests
+              run: |
+                  newman run postman/Task_Manager_API.postman_collection.json \
+                    -e postman/pr-test-environment.json \
+                    --reporters cli,json \
+                    --reporter-json-export pr-newman-report.json \
+                    --suppress-exit-code
+
+            - name: Comment PR with test results
+              uses: actions/github-script@v6
+              with:
+                  script: |
+                      const fs = require('fs');
+                      try {
+                        const report = JSON.parse(fs.readFileSync('pr-newman-report.json', 'utf8'));
+                        const { stats, failures } = report.run;
+                        
+                        const comment = `## 🧪 Newman API Test Results for PR #${{ github.event.number }}
+                        
+                        ### Test Summary
+                        - ✅ **Passed:** ${stats.assertions.passed}
+                        - ❌ **Failed:** ${stats.assertions.failed}
+                        - 📊 **Total:** ${stats.assertions.total}
+                        - ⏱️ **Duration:** ${stats.totalDuration}ms
+                        
+                        ${failures.length > 0 ? `
+                        ### Failed Tests
+                        ${failures.map(f => `- ❌ ${f.error.name}: ${f.error.message}`).join('\n')}
+                        ` : '🎉 All tests passed!'}
+                        
+                        ### Test Details
+                        - **Collection:** Task Manager API
+                        - **Environment:** PR Test
+                        - **Run ID:** ${{ github.run_id }}
+                        
+                        [View full workflow](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})
+                        `;
+                        
+                        // Find existing comment
+                        const { data: comments } = await github.rest.issues.listComments({
+                          owner: context.repo.owner,
+                          repo: context.repo.repo,
+                          issue_number: context.issue.number,
+                        });
+                        
+                        const existingComment = comments.find(comment => 
+                          comment.body.includes('🧪 Newman API Test Results') && 
+                          comment.user.type === 'Bot'
+                        );
+                        
+                        if (existingComment) {
+                          // Update existing comment
+                          await github.rest.issues.updateComment({
+                            owner: context.repo.owner,
+                            repo: context.repo.repo,
+                            comment_id: existingComment.id,
+                            body: comment
+                          });
+                        } else {
+                          // Create new comment
+                          await github.rest.issues.createComment({
+                            issue_number: context.issue.number,
+                            owner: context.repo.owner,
+                            repo: context.repo.repo,
+                            body: comment
+                          });
+                        }
+                      } catch (error) {
+                        console.log('Could not parse Newman report:', error.message);
+                        
+                        // Fallback comment
+                        await github.rest.issues.createComment({
+                          issue_number: context.issue.number,
+                          owner: context.repo.owner,
+                          repo: context.repo.repo,
+                          body: `## 🧪 Newman API Test Results for PR #${{ github.event.number }}
+                          
+                          ⚠️ Could not parse test results. Check the [workflow logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.
+                          `
+                        });
+                      }
+
+            - name: Stop application
+              if: always()
+              run: |
+                  if [ ! -z "$SERVER_PID" ]; then
+                    kill $SERVER_PID || true
+                  fi
+
+            - name: Upload Newman report
+              uses: actions/upload-artifact@v3
+              with:
+                  name: pr-newman-report-${{ github.event.number }}
+                  path: pr-newman-report.json

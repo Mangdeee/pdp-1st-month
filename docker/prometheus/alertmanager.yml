@@ -1,0 +1,51 @@
+global:
+  resolve_timeout: 5m
+
+templates:
+  - '/etc/alertmanager/*.tmpl'
+
+# Route tree for alerts
+route:
+  group_by: ["alertname", "cluster", "service"]
+  group_wait: 10s
+  group_interval: 10s
+  repeat_interval: 12h
+  receiver: "google-chat"
+  routes:
+    - match:
+        severity: critical
+      receiver: "google-chat-critical"
+      continue: true
+    - match:
+        severity: warning
+      receiver: "google-chat-warning"
+
+# Inhibition rules (suppress less important alerts when critical ones fire)
+inhibit_rules:
+  - source_match:
+      severity: "critical"
+    target_match:
+      severity: "warning"
+    equal: ["alertname", "cluster", "service"]
+
+# Receivers
+receivers:
+  - name: "google-chat"
+    webhook_configs:
+      - url: "https://chat.googleapis.com/v1/spaces/AAQAt3dXcjQ/messages?key=AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI&token=nIRlvCIpM6r0Pvd0njbyVaJuq1-VTs6AopbRvrYnJOE"
+        send_resolved: true
+        max_alerts: 0
+
+  - name: "google-chat-critical"
+    webhook_configs:
+      - url: "https://chat.googleapis.com/v1/spaces/AAQAt3dXcjQ/messages?key=AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI&token=nIRlvCIpM6r0Pvd0njbyVaJuq1-VTs6AopbRvrYnJOE"
+        send_resolved: true
+        max_alerts: 0
+
+  - name: "google-chat-warning"
+    webhook_configs:
+      - url: "https://chat.googleapis.com/v1/spaces/AAQAt3dXcjQ/messages?key=AIzaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI&token=nIRlvCIpM6r0Pvd0njbyVaJuq1-VTs6AopbRvrYnJOE"
+        send_resolved: true
+        max_alerts: 0
+        http_config:
+          follow_redirects: true

@@ -1,0 +1,85 @@
+groups:
+  - name: task_manager_alerts
+    interval: 30s
+    rules:
+      # High Error Rate Alert
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[5m])) by (job)
+            /
+            sum(rate(http_requests_total[5m])) by (job)
+          ) * 100 > 5
+        for: 5m
+        labels:
+          severity: critical
+          service: task-manager
+        annotations:
+          summary: "High error rate detected in {{ $labels.job }}"
+          description: "Error rate is {{ $value | humanizePercentage }}% (threshold: 5%) for the last 5 minutes"
+
+      # High P99 Latency Alert
+      - alert: HighP99Latency
+        expr: |
+          histogram_quantile(0.99, 
+            sum(rate(http_request_duration_seconds_bucket[5m])) by (le, job)
+          ) > 0.5
+        for: 1m  # Reduced to 1 minute for easier testing (change back to 5m for production)
+        labels:
+          severity: warning
+          service: task-manager
+        annotations:
+          summary: "High P99 latency in {{ $labels.job }}"
+          description: "P99 latency is {{ $value | humanize }}s (threshold: 500ms) for the last 1 minute"
+
+      # Service Availability Alert
+      - alert: LowAvailability
+        expr: |
+          (
+            sum(rate(http_requests_total{status!~"5.."}[5m])) by (job)
+            /
+            sum(rate(http_requests_total[5m])) by (job)
+          ) * 100 < 99
+        for: 10m
+        labels:
+          severity: critical
+          service: task-manager
+        annotations:
+          summary: "Low availability in {{ $labels.job }}"
+          description: "Availability is {{ $value | humanizePercentage }}% (threshold: 99%) for the last 10 minutes"
+
+      # Service Down Alert
+      - alert: ServiceDown
+        expr: up{job="task-manager"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: task-manager
+        annotations:
+          summary: "Service {{ $labels.job }} is down"
+          description: "Service {{ $labels.job }} has been down for more than 2 minutes"
+
+      # High Request Rate Alert
+      - alert: HighRequestRate
+        expr: |
+          sum(rate(http_requests_total[5m])) by (job) > 1000
+        for: 5m
+        labels:
+          severity: warning
+          service: task-manager
+        annotations:
+          summary: "High request rate in {{ $labels.job }}"
+          description: "Request rate is {{ $value | humanize }} req/s (threshold: 1000 req/s) for the last 5 minutes"
+
+      # Database Connection Issues (if we add postgres exporter)
+      - alert: DatabaseConnectionIssues
+        expr: |
+          pg_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: postgres
+        annotations:
+          summary: "Database connection issues"
+          description: "PostgreSQL database is not responding"
+

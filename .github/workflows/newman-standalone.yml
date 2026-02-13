@@ -1,0 +1,138 @@
+name: Newman API Tests (Standalone)
+
+on:
+    workflow_dispatch:
+        inputs:
+            environment:
+                description: "Environment to test"
+                required: true
+                default: "local"
+                type: choice
+                options:
+                    - local
+                    - staging
+                    - production
+            collection:
+                description: "Postman collection to run"
+                required: true
+                default: "Task_Manager_API"
+                type: string
+
+jobs:
+    newman-tests:
+        name: Run Newman Tests
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v4
+
+            - name: Install Newman
+              run: npm install -g newman newman-reporter-html
+
+            - name: Set environment URL
+              id: set-url
+              run: |
+                  case "${{ github.event.inputs.environment }}" in
+                    "local")
+                      echo "url=http://localhost:8080" >> $GITHUB_OUTPUT
+                      ;;
+                    "staging")
+                      echo "url=${{ secrets.STAGING_URL }}" >> $GITHUB_OUTPUT
+                      ;;
+                    "production")
+                      echo "url=${{ secrets.PRODUCTION_URL }}" >> $GITHUB_OUTPUT
+                      ;;
+                  esac
+
+            - name: Create environment file
+              run: |
+                  cat > postman/${{ github.event.inputs.environment }}-environment.json << EOF
+                  {
+                    "id": "${{ github.event.inputs.environment }}-env",
+                    "name": "${{ github.event.inputs.environment }} Environment",
+                    "values": [
+                      {
+                        "key": "base_url",
+                        "value": "${{ steps.set-url.outputs.url }}",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "api_version",
+                        "value": "v1",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "environment",
+                        "value": "${{ github.event.inputs.environment }}",
+                        "type": "default",
+                        "enabled": true
+                      },
+                      {
+                        "key": "task_id",
+                        "value": "",
+                        "type": "any",
+                        "enabled": true
+                      }
+                    ],
+                    "_postman_variable_scope": "environment"
+                  }
+                  EOF
+
+            - name: Run Newman tests
+              run: |
+                  newman run postman/${{ github.event.inputs.collection }}.postman_collection.json \
+                    -e postman/${{ github.event.inputs.environment }}-environment.json \
+                    --reporters cli,html,json \
+                    --reporter-html-export newman-report.html \
+                    --reporter-json-export newman-report.json \
+                    --suppress-exit-code
+
+            - name: Upload Newman reports
+              uses: actions/upload-artifact@v3
+              with:
+                  name: newman-report-${{ github.event.inputs.environment }}
+                  path: |
+                      newman-report.html
+                      newman-report.json
+
+            - name: Comment PR with test results
+              if: github.event_name == 'pull_request'
+              uses: actions/github-script@v6
+              with:
+                  script: |
+                      const fs = require('fs');
+                      try {
+                        const report = JSON.parse(fs.readFileSync('newman-report.json', 'utf8'));
+                        const { stats, failures } = report.run;
+                        
+                        const comment = `## 🧪 Newman API Test Results
+                        
+                        **Environment:** ${{ github.event.inputs.environment }}
+                        **Collection:** ${{ github.event.inputs.collection }}
+                        
+                        ### Test Summary
+                        - ✅ **Passed:** ${stats.assertions.passed}
+                        - ❌ **Failed:** ${stats.assertions.failed}
+                        - 📊 **Total:** ${stats.assertions.total}
+                        - ⏱️ **Duration:** ${stats.totalDuration}ms
+                        
+                        ${failures.length > 0 ? `
+                        ### Failed Tests
+                        ${failures.map(f => `- ❌ ${f.error.name}: ${f.error.message}`).join('\n')}
+                        ` : '🎉 All tests passed!'}
+                        
+                        [View detailed report](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})
+                        `;
+                        
+                        github.rest.issues.createComment({
+                          issue_number: context.issue.number,
+                          owner: context.repo.owner,
+                          repo: context.repo.repo,
+                          body: comment
+                        });
+                      } catch (error) {
+                        console.log('Could not parse Newman report:', error.message);
+                      }
